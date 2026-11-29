@@ -136,12 +136,72 @@ Or use the provided script:
 bash run_evaluate.sh
 ```
 
+## Paired RAG pipeline
+
+The paired RAG runner consumes the human-approved `frozen_pairs.json` from counterfactual preparation. It builds a separate index for every pair and condition, using that pair's context paragraphs. Text is chunked with source metadata retained, embedded with Gemini Embedding, and ranked using a hybrid of dense cosine similarity and lexical term matching. The Google AI API is used for embeddings and answer generation.
+
+Build indexes for a two-pair pilot:
+
+```bash
+python run_rag.py --stage index --frozen_pairs outputs/counterfactual/frozen_pairs.json --sample_limit 2 --seed 0
+```
+
+Run both original and edited conditions using the same question and settings:
+
+```bash
+python run_rag.py --stage run --frozen_pairs outputs/counterfactual/frozen_pairs.json --sample_limit 2 --seed 0 --top_k 5
+```
+
+`rag_outputs.jsonl` records retrieved passages, source IDs and dense/lexical/hybrid scores, structured answers and citations, and whether the edited evidence paragraph was retrieved. `rag_errors.jsonl` records per-condition failures; `rag_manifest.json` captures selected pairs and settings. Use the same selection options and index configuration for indexing and inference. `--rebuild_index` regenerates embeddings; otherwise compatible saved indexes are reused. The default embedding model is `gemini-embedding-001` with 768 output dimensions; the answer model defaults to `gemini-3.5-flash-lite`. Adjust `--chunk_size`, `--chunk_overlap`, `--embedding_batch_size`, `--lexical_weight`, `--request_interval_seconds`, `--max_retries`, and `--retry_backoff_seconds` as needed.
+
+This initial RAG pipeline uses per-example FinLFQA context paragraphs as its corpus, not complete filings. It includes paired inference and automatic response classification; statistical analysis is still a later step.
+
+## Counterfactual response evaluation
+
+After paired RAG inference, classify each edited-condition response against the original and revised reference answers:
+
+```bash
+python evaluate_rag.py --frozen_pairs outputs/counterfactual/frozen_pairs.json --rag_outputs outputs/rag/rag_outputs.jsonl --sample_limit 2 --seed 0
+```
+
+The evaluator labels the edited response as following the edited fact, retaining the original answer, another answer, or abstaining. It compares semantic answers with the Gemini evaluator and independently checks reference numerical values using 1% relative or 1e-5 absolute tolerance plus common financial scale conversions. A numeric mismatch prevents a claimed reference match. Mixed or contradictory responses count as other answers. Missing outputs and evaluator errors are reported separately, not silently treated as ordinary outcomes.
+
+`evaluated_outputs/rag/rag_evaluation.jsonl` contains per-pair labels, judge rationale and raw output, numerical checks, and whether the target evidence was retrieved. `rag_evaluation_summary.json` provides outcome rates overall and grouped by edited-evidence retrieval. This remains an automatic evaluator; the blind 100-pair human validation is a later planned step.
+
+## Counterfactual dataset preparation
+
+The preparation entry point creates edit candidates from FinLFQA's supplied, company-keyed context paragraphs. It checks that an edited paragraph is cited as answer evidence, the cited original fact occurs in that paragraph, only that paragraph changes, and all revised reference clauses are present. Semantic correctness and arithmetic consistency still require human review before a pair can enter the frozen dataset.
+
+Start with a small pilot:
+
+```bash
+python prepare_counterfactual_dataset.py \
+    --stage generate \
+    --dataset_name Dragongon/FinLFQA \
+    --split validation \
+    --sample_limit 2 \
+    --seed 0
+```
+
+The command writes `eligibility.json`, `candidates.jsonl`, `edit_attempts.jsonl`, `generation_errors.jsonl`, `review_queue.csv`, and `preparation_manifest.json` under `outputs/counterfactual/`. The review CSV includes the question, both answers, original and edited paragraph, fact-change summary, and calculation notes. Check that the answer and all dependent numbers follow from the changed paragraph. Set `decision` to `approve` or `reject`; approved rows must also name the reviewer. Then freeze the reviewed pairs:
+
+For reproducibility, pass `--dataset_revision <revision>` to pin a Hugging Face dataset revision. Generation resumes by skipping IDs already present in `candidates.jsonl`; use a new output folder when starting an independent candidate set.
+
+```bash
+python prepare_counterfactual_dataset.py --stage freeze
+```
+
+This writes `frozen_pairs.json`, `review_audit.json`, and `freeze_manifest.json`. Only explicitly approved pairs are exported. This stage currently uses the context passages available in FinLFQA; it does not retrieve or edit full SEC filings. Full-report ingestion remains to be decided and implemented separately.
+
 ## Project Structure
 
 ```
 FinLFQA/
 ├── run.py                  # Main inference script
 ├── evaluate.py             # Evaluation script
+├── prepare_counterfactual_dataset.py  # Generate, review, and freeze counterfactual pairs
+├── run_rag.py              # Build condition-specific indexes and run paired RAG inference
+├── evaluate_rag.py         # Classify paired RAG responses and summarize outcomes
 ├── src/
 │   ├── generation.py       # Separated and iterative generation logic
 │   ├── llm_inference.py    # LLM inference backends (API + vLLM)
@@ -150,6 +210,9 @@ FinLFQA/
 │   ├── api_utils.py        # Async OpenAI API utilities
 │   ├── code_execution.py   # Code extraction and execution
 │   ├── evaluate_utils.py   # Evaluation metrics and utilities
+│   ├── counterfactual_data.py  # Eligibility, edit validation, paired dataset helpers
+│   ├── rag_pipeline.py     # Embeddings, chunking, hybrid retrieval, structured RAG answers
+│   ├── rag_evaluation.py   # Paired outcome labels, numeric checks, summaries
 │   └── message_formatting.py  # Chat template formatting
 ├── run_gpt.sh              # Script for API-based inference
 ├── run_vllm.sh             # Script for vLLM-based inference
