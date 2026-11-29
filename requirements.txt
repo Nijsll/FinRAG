@@ -3,7 +3,6 @@ transformers
 openai
 anthropic
 google-genai
-vllm
 torch
 tqdm
 aiolimiter

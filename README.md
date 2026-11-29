@@ -24,6 +24,8 @@ The benchmark contains 1,008 expert-annotated examples (302 development + 706 te
 pip install -r requirements.txt
 ```
 
+This installs the API and evaluation dependencies. Local vLLM inference is optional and is supported only on compatible Linux/WSL configurations. Follow the platform's vLLM and PyTorch compatibility guidance, then install `requirements-vllm.txt` there. The API and counterfactual RAG workflows do not require vLLM.
+
 For Google Gemini API access, copy `.env.example` to `.env` and set `GOOGLE_API_KEY` in that local file. `.env` is ignored by Git. The key can also be provided through the process environment or the existing `--api_key` option; it is never written into run manifests.
 
 ## Dataset
@@ -105,7 +107,7 @@ bash run_vllm.sh
 | `--example_ids` | Comma-separated dataset IDs to select explicitly | all examples |
 | `--seed` | Seed for reproducible sample selection | `0` |
 
-Generation and evaluation accept `--sample_limit`, `--example_ids`, and `--seed`. Each writes a `run_manifest.json` beside its outputs with the selected IDs and non-secret configuration. Use the same sample selection options for generation and evaluation. Additional configuration fields for source scope, edit model, retrieval, prompts, and evaluator are recorded for the planned research pipeline; the current benchmark runner still uses its existing context-based generation and evaluation behavior.
+Generation and evaluation accept `--sample_limit`, `--example_ids`, and `--seed`. Each writes a `run_manifest.json` beside its outputs with the selected IDs and non-secret configuration. Use the same sample selection options for generation and evaluation. The original benchmark runner retains its context-based generation and evaluation behavior; the separate counterfactual pipeline has dedicated preparation, retrieval, response-classification, and analysis entry points below.
 
 ## Evaluation
 
@@ -154,7 +156,7 @@ python run_rag.py --stage run --frozen_pairs outputs/counterfactual/frozen_pairs
 
 `rag_outputs.jsonl` records retrieved passages, source IDs and dense/lexical/hybrid scores, structured answers and citations, and whether the edited evidence paragraph was retrieved. `rag_errors.jsonl` records per-condition failures; `rag_manifest.json` captures selected pairs and settings. Use the same selection options and index configuration for indexing and inference. `--rebuild_index` regenerates embeddings; otherwise compatible saved indexes are reused. The default embedding model is `gemini-embedding-001` with 768 output dimensions; the answer model defaults to `gemini-3.5-flash-lite`. Adjust `--chunk_size`, `--chunk_overlap`, `--embedding_batch_size`, `--lexical_weight`, `--request_interval_seconds`, `--max_retries`, and `--retry_backoff_seconds` as needed.
 
-This initial RAG pipeline uses per-example FinLFQA context paragraphs as its corpus, not complete filings. It includes paired inference and automatic response classification; statistical analysis is still a later step.
+This initial RAG pipeline uses per-example FinLFQA context paragraphs as its corpus, not complete filings. It includes paired inference, automatic response classification, blind human validation, and statistical analysis.
 
 ## Counterfactual response evaluation
 
@@ -166,7 +168,32 @@ python evaluate_rag.py --frozen_pairs outputs/counterfactual/frozen_pairs.json -
 
 The evaluator labels the edited response as following the edited fact, retaining the original answer, another answer, or abstaining. It compares semantic answers with the Gemini evaluator and independently checks reference numerical values using 1% relative or 1e-5 absolute tolerance plus common financial scale conversions. A numeric mismatch prevents a claimed reference match. Mixed or contradictory responses count as other answers. Missing outputs and evaluator errors are reported separately, not silently treated as ordinary outcomes.
 
-`evaluated_outputs/rag/rag_evaluation.jsonl` contains per-pair labels, judge rationale and raw output, numerical checks, and whether the target evidence was retrieved. `rag_evaluation_summary.json` provides outcome rates overall and grouped by edited-evidence retrieval. This remains an automatic evaluator; the blind 100-pair human validation is a later planned step.
+`evaluated_outputs/rag/rag_evaluation.jsonl` contains per-pair labels, judge rationale and raw output, numerical checks, and whether the target evidence was retrieved. `rag_evaluation_summary.json` provides outcome rates overall and grouped by edited-evidence retrieval. The human validation and analysis commands below compare automatic labels with blinded annotations and calculate paired outcome statistics.
+
+## Human validation and analysis
+
+Prepare a seeded, blinded annotation sample (default 100; use a small sample while checking the workflow):
+
+```bash
+python prepare_human_validation.py \
+  --frozen_pairs outputs/counterfactual/frozen_pairs.json \
+  --evaluations evaluated_outputs/rag/rag_evaluation.jsonl \
+  --sample_size 2 --seed 0 \
+  --output_path outputs/manual_validation
+```
+
+Share only `human_annotation_template.csv` and `annotation_instructions.md` with annotators. Keep `validation_key.json` private until annotation is complete. After filling in the manual labels, run:
+
+```bash
+python analyze_rag.py \
+  --evaluations evaluated_outputs/rag/rag_evaluation.jsonl \
+  --frozen_pairs outputs/counterfactual/frozen_pairs.json \
+  --manual_labels outputs/manual_validation/human_annotation_template.csv \
+  --validation_key outputs/manual_validation/validation_key.json \
+  --output_path evaluated_outputs/rag/analysis --seed 0
+```
+
+The analysis reports outcome rates and Wilson intervals, paired reference-match transitions, an exact McNemar test, a bootstrap interval for the paired rate difference, and manual/evaluator agreement with a disagreement review file. Unclassified or incomplete records are counted separately. It also writes a market-cap linkage template. Fill it with market-cap data and source/date provenance to enable the secondary comparison; by default, data must be no more than seven days before each report date and both size groups need at least 20 pairs for inferential comparisons. See the detailed workflow in `docs/user-guide.md` (local, Git-ignored documentation).
 
 ## Counterfactual dataset preparation
 
@@ -202,6 +229,8 @@ FinLFQA/
 ├── prepare_counterfactual_dataset.py  # Generate, review, and freeze counterfactual pairs
 ├── run_rag.py              # Build condition-specific indexes and run paired RAG inference
 ├── evaluate_rag.py         # Classify paired RAG responses and summarize outcomes
+├── prepare_human_validation.py  # Create a blinded human annotation sample
+├── analyze_rag.py          # Paired statistics, agreement, and company-size analysis
 ├── src/
 │   ├── generation.py       # Separated and iterative generation logic
 │   ├── llm_inference.py    # LLM inference backends (API + vLLM)
@@ -213,10 +242,13 @@ FinLFQA/
 │   ├── counterfactual_data.py  # Eligibility, edit validation, paired dataset helpers
 │   ├── rag_pipeline.py     # Embeddings, chunking, hybrid retrieval, structured RAG answers
 │   ├── rag_evaluation.py   # Paired outcome labels, numeric checks, summaries
+│   ├── study_analysis.py   # Statistical summaries, market-cap linkage, human agreement
 │   └── message_formatting.py  # Chat template formatting
 ├── run_gpt.sh              # Script for API-based inference
 ├── run_vllm.sh             # Script for vLLM-based inference
-└── run_evaluate.sh         # Script for evaluation
+├── run_evaluate.sh         # Script for evaluation
+├── requirements.txt        # Base API and evaluation dependencies
+└── requirements-vllm.txt   # Optional local inference dependencies for Linux/WSL
 ```
 
 ## Citation

@@ -2,7 +2,6 @@ import asyncio
 from dataclasses import dataclass
 
 import anthropic
-import vllm
 from google import genai
 from openai import AsyncOpenAI
 from tqdm import tqdm
@@ -104,9 +103,18 @@ class VLLMInference:
     max_model_len: int = -1
 
     def __post_init__(self):
+        try:
+            import vllm
+        except ImportError as error:
+            raise RuntimeError(
+                "Local model inference requires vLLM. Install the platform-specific "
+                "requirements from requirements-vllm.txt on a supported Linux/WSL system."
+            ) from error
+
+        self.vllm = vllm
         if 'mistral-small' in self.model_name.lower():
             if self.max_model_len != -1:
-                self.llm = vllm.LLM(
+                self.llm = self.vllm.LLM(
                     model=self.model_name,
                     tokenizer_mode="mistral",
                     tensor_parallel_size=self.gpu_count,
@@ -115,17 +123,17 @@ class VLLMInference:
                     max_model_len=self.max_model_len
                 )
             else:
-                self.llm = vllm.LLM(
+                self.llm = self.vllm.LLM(
                     model=self.model_name,
                     tokenizer_mode="mistral",
                     tensor_parallel_size=self.gpu_count,
                     gpu_memory_utilization=self.gpu_memory_utilization,
                     dtype="half"
                 )
-            self.sampling_params = vllm.SamplingParams(max_tokens=self.max_tokens, temperature=0.15)
+            self.sampling_params = self.vllm.SamplingParams(max_tokens=self.max_tokens, temperature=0.15)
         else:
             if self.max_model_len != -1:
-                self.llm = vllm.LLM(
+                self.llm = self.vllm.LLM(
                     model=self.model_name,
                     tokenizer=self.model_name,
                     tokenizer_mode="auto",
@@ -135,7 +143,7 @@ class VLLMInference:
                     max_model_len=self.max_model_len
                 )
             else:        
-                self.llm = vllm.LLM(
+                self.llm = self.vllm.LLM(
                     model=self.model_name,
                     tokenizer=self.model_name,
                     tokenizer_mode="auto",
@@ -143,7 +151,7 @@ class VLLMInference:
                     gpu_memory_utilization=self.gpu_memory_utilization,
                     dtype="half"
                 )
-            self.sampling_params = vllm.SamplingParams(max_tokens=self.max_tokens)
+            self.sampling_params = self.vllm.SamplingParams(max_tokens=self.max_tokens)
 
     def generate_response(self, inputs):
         if 'mistral-small' in self.model_name.lower():

@@ -1,0 +1,4 @@
+# Optional local inference dependency. Install only on a supported Linux/WSL setup
+# after checking the vLLM and PyTorch compatibility instructions for your hardware.
+-r requirements.txt
+vllm

@@ -40,3 +40,6 @@ upload_to_hf.py
 # Environment and secrets
 .env
 *.key
+
+# Local-only scripts
+local_scripts/
