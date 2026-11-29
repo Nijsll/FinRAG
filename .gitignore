@@ -30,6 +30,9 @@ evaluated_*_outputs/
 # Data (hosted on HuggingFace)
 data/
 
+# Local project documentation
+docs/
+
 # HuggingFace upload artifacts
 hf_upload/
 upload_to_hf.py

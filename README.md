@@ -24,6 +24,8 @@ The benchmark contains 1,008 expert-annotated examples (302 development + 706 te
 pip install -r requirements.txt
 ```
 
+For Google Gemini API access, copy `.env.example` to `.env` and set `GOOGLE_API_KEY` in that local file. `.env` is ignored by Git. The key can also be provided through the process environment or the existing `--api_key` option; it is never written into run manifests.
+
 ## Dataset
 
 The dataset is hosted on HuggingFace:
@@ -99,6 +101,11 @@ bash run_vllm.sh
 | `--api_key` | API key for the model provider | |
 | `--max_tokens` | Maximum generation tokens | `2048` |
 | `--iterative_max_iterations` | Max feedback iterations (iterative mode) | `3` |
+| `--sample_limit` | Deterministically select this many examples for a pilot run | all examples |
+| `--example_ids` | Comma-separated dataset IDs to select explicitly | all examples |
+| `--seed` | Seed for reproducible sample selection | `0` |
+
+Generation and evaluation accept `--sample_limit`, `--example_ids`, and `--seed`. Each writes a `run_manifest.json` beside its outputs with the selected IDs and non-secret configuration. Use the same sample selection options for generation and evaluation. Additional configuration fields for source scope, edit model, retrieval, prompts, and evaluator are recorded for the planned research pipeline; the current benchmark runner still uses its existing context-based generation and evaluation behavior.
 
 ## Evaluation
 

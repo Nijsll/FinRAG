@@ -9,3 +9,4 @@ tqdm
 aiolimiter
 rouge-score
 bert-score
+python-dotenv

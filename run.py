@@ -9,6 +9,13 @@ from transformers import AutoTokenizer
 from src.generation import SeperatedGeneration, IterativeGeneration
 from src.llm_inference import *
 from utils.code_execution import get_code_execution_results
+from utils.experiment_config import (
+    load_local_environment,
+    parse_example_ids,
+    resolve_google_api_key,
+    select_examples,
+    write_run_manifest,
+)
 
 
 def load_hf_data(dataset_name, split):
@@ -23,11 +30,25 @@ def load_hf_data(dataset_name, split):
 
 
 if __name__ == '__main__':
+    load_local_environment()
     parser = argparse.ArgumentParser()
     # dataset config
     parser.add_argument('--dataset_name', type=str, default='Dragongon/FinLFQA')
     parser.add_argument('--split', type=str, default='test')
     parser.add_argument('--output_path', type=str, default='outputs')
+    parser.add_argument('--sample_limit', type=int, default=None,
+                        help='Optional deterministic sample size for pilot runs')
+    parser.add_argument('--example_ids', type=str, default='',
+                        help='Optional comma-separated dataset IDs to run')
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--source_document_scope', choices=['context', 'full_reports'], default='context',
+                        help='Document scope recorded in the run manifest; current code uses benchmark context')
+    parser.add_argument('--edit_model_name', type=str, default='gemini-3.5-flash-lite')
+    parser.add_argument('--embedding_model_name', type=str, default='')
+    parser.add_argument('--retrieval_top_k', type=int, default=5)
+    parser.add_argument('--chunk_size', type=int, default=1000)
+    parser.add_argument('--prompt_version', type=str, default='finlfqa-default-v1')
+    parser.add_argument('--evaluator_model_name', type=str, default='gpt-4o-mini')
 
     # model config
     parser.add_argument('--model_name', type=str, default='gpt-4o')
@@ -48,6 +69,13 @@ if __name__ == '__main__':
     parser.add_argument("--iterative_max_iterations", type=int, default=3)
 
     args = parser.parse_args()
+    requested_example_ids = parse_example_ids(args.example_ids)
+
+    api_model_names = [args.model_name, args.iterative_extraction_model_name, args.feedback_model_name]
+    if args.api and any('gemini' in name.lower() for name in api_model_names):
+        args.api_key = resolve_google_api_key(args.api_key)
+        if not args.api_key:
+            parser.error('Gemini API selected but no key was found; set GOOGLE_API_KEY in .env or the environment, or pass --api_key.')
 
     try:
         gpu_count = len(os.environ["CUDA_VISIBLE_DEVICES"].split(","))
@@ -55,10 +83,36 @@ if __name__ == '__main__':
         gpu_count = None
 
     # create output directory if not exists
-    os.makedirs(os.path.join(args.output_path, args.generative_mode), exist_ok=True)
+    run_output_path = os.path.join(args.output_path, args.generative_mode)
+    os.makedirs(run_output_path, exist_ok=True)
 
     # load data
     data = load_hf_data(args.dataset_name, args.split)
+    data = select_examples(data, args.sample_limit, requested_example_ids, args.seed)
+    write_run_manifest(run_output_path, {
+        'pipeline': 'finlfqa_generation',
+        'dataset_name': args.dataset_name,
+        'split': args.split,
+        'source_document_scope': args.source_document_scope,
+        'model_name': args.model_name,
+        'edit_model_name': args.edit_model_name,
+        'embedding_model_name': args.embedding_model_name,
+        'retrieval_top_k': args.retrieval_top_k,
+        'chunk_size': args.chunk_size,
+        'prompt_version': args.prompt_version,
+        'evaluator_model_name': args.evaluator_model_name,
+        'seed': args.seed,
+        'sample_limit': args.sample_limit,
+        'requested_example_ids': sorted(requested_example_ids) if requested_example_ids else None,
+        'generative_mode': args.generative_mode,
+        'api': args.api,
+        'max_tokens': args.max_tokens,
+        'max_model_len': args.max_model_len,
+        'iterative_extraction_model_name': args.iterative_extraction_model_name,
+        'feedback_model_name': args.feedback_model_name,
+        'iterative_max_iterations': args.iterative_max_iterations,
+    }, [item['id'] for item in data],
+       filename=args.model_name.split('/')[-1] + '.run_manifest.json')
 
     # load model
     if args.api:
@@ -97,7 +151,7 @@ if __name__ == '__main__':
                 'attribution_input': attribution_input,
                 'attribution': attribution
             })
-        with open(args.output_path + '/' + args.generative_mode + '/' + args.model_name.split('/')[-1] + '.json', 'w') as f:
+        with open(run_output_path + '/' + args.model_name.split('/')[-1] + '.json', 'w') as f:
             json.dump(outputs, f, indent=4)
 
     elif args.generative_mode == 'iterative':
@@ -191,5 +245,5 @@ if __name__ == '__main__':
             
             print(f"Iteration {num_iteration} complete. {len(new_data)} items remaining.")
 
-        with open(args.output_path + '/' + args.generative_mode + '/' + args.model_name.split('/')[-1] + '.json', 'w') as f:
+        with open(run_output_path + '/' + args.model_name.split('/')[-1] + '.json', 'w') as f:
             json.dump(outputs, f, indent=4)

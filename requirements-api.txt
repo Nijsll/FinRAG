@@ -1,0 +1,11 @@
+datasets
+transformers
+openai
+anthropic
+google-genai
+torch
+tqdm
+aiolimiter
+rouge-score
+bert-score
+python-dotenv

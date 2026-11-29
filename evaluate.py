@@ -6,6 +6,13 @@ from datasets import load_dataset
 from transformers import AutoTokenizer
 from utils.evaluate_utils import *
 from src.llm_inference import *
+from utils.experiment_config import (
+    load_local_environment,
+    parse_example_ids,
+    resolve_google_api_key,
+    select_examples,
+    write_run_manifest,
+)
 
 
 def load_hf_data(dataset_name, split):
@@ -161,6 +168,7 @@ def evaluate_iterative_generation(data, response_files, output_path, evaluate_mo
 
 
 if __name__ == '__main__':
+    load_local_environment()
     parser = argparse.ArgumentParser()
     # dataset config
     parser.add_argument('--dataset_name', type=str, default='Dragongon/FinLFQA')
@@ -168,6 +176,13 @@ if __name__ == '__main__':
     # llm generation directory
     parser.add_argument('--response_path', type=str, default='outputs/separated')
     parser.add_argument('--output_path', type=str, default='evaluated_outputs/separated')
+    parser.add_argument('--sample_limit', type=int, default=None,
+                        help='Optional deterministic sample size matching the generation pilot')
+    parser.add_argument('--example_ids', type=str, default='',
+                        help='Optional comma-separated dataset IDs to evaluate')
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--source_document_scope', choices=['context', 'full_reports'], default='context')
+    parser.add_argument('--prompt_version', type=str, default='finlfqa-evaluation-v1')
 
     # model config
     # evaluate mode
@@ -191,6 +206,12 @@ if __name__ == '__main__':
     parser.add_argument("--gpu_memory_utilization", type=float, default=0.95)
 
     args = parser.parse_args()
+    requested_example_ids = parse_example_ids(args.example_ids)
+    if args.api and any('gemini' in name.lower() for name in
+                        [args.llm_evaluation_model_name, args.extraction_model_name]):
+        args.api_key = resolve_google_api_key(args.api_key)
+        if not args.api_key:
+            parser.error('Gemini API selected for evaluation but no key was found; set GOOGLE_API_KEY in .env or the environment, or pass --api_key.')
 
     try:
         gpu_count = len(os.environ["CUDA_VISIBLE_DEVICES"].split(","))
@@ -202,10 +223,31 @@ if __name__ == '__main__':
 
     # load data
     data = load_hf_data(args.dataset_name, args.split)
+    data = select_examples(data, args.sample_limit, requested_example_ids, args.seed)
+    write_run_manifest(args.output_path, {
+        'pipeline': 'finlfqa_evaluation',
+        'dataset_name': args.dataset_name,
+        'split': args.split,
+        'source_document_scope': args.source_document_scope,
+        'prompt_version': args.prompt_version,
+        'evaluator_model_name': args.llm_evaluation_model_name,
+        'extraction_model_name': args.extraction_model_name,
+        'seed': args.seed,
+        'sample_limit': args.sample_limit,
+        'requested_example_ids': sorted(requested_example_ids) if requested_example_ids else None,
+        'evaluate_mode': args.evaluate_mode,
+        'response_path': args.response_path,
+        'last_iteration': args.last_iteration,
+        'api': args.api,
+        'max_tokens': args.max_tokens,
+    }, [item['id'] for item in data])
 
     # load all files in the response path
-    response_files = os.listdir(args.response_path)
-    response_files = [os.path.join(args.response_path, file) for file in response_files]
+    response_files = [
+        os.path.join(args.response_path, file)
+        for file in os.listdir(args.response_path)
+        if file.lower().endswith('.json') and not file.endswith('.run_manifest.json')
+    ]
 
     # load model
     if args.llm_evaluation_model_name:
@@ -218,7 +260,7 @@ if __name__ == '__main__':
             elif 'gemini' in args.llm_evaluation_model_name.lower():
                 llm_evaluation_model = GeminiInference(args.llm_evaluation_model_name, args.api_key, args.requests_per_minute, args.max_tokens)
             else:
-                model = APIInference(args.model_name, args.api_key, args.requests_per_minute, args.max_tokens)
+                llm_evaluation_model = APIInference(args.llm_evaluation_model_name, args.api_key, args.requests_per_minute, args.max_tokens)
         else:
             llm_evaluation_model = VLLMInference(args.llm_evaluation_model_name, gpu_count, args.gpu_memory_utilization, args.max_tokens, args.max_model_len)
             tokenizer = AutoTokenizer.from_pretrained(args.llm_evaluation_model_name, verbose=False, trust_remote_code=True)
@@ -231,11 +273,11 @@ if __name__ == '__main__':
         else:
             if args.api:
                 tokenizer = ''
-                if 'gpt' in args.llm_evaluation_model_name.lower():
+                if 'gpt' in args.extraction_model_name.lower():
                     extraction_model = GPTInference(args.extraction_model_name, args.api_key, args.requests_per_minute, args.max_tokens)
-                elif 'claude' in args.llm_evaluation_model_name.lower():
+                elif 'claude' in args.extraction_model_name.lower():
                     extraction_model = ClaudeInference(args.extraction_model_name, args.api_key, args.requests_per_minute, args.max_tokens)
-                elif 'gemini' in args.llm_evaluation_model_name.lower():
+                elif 'gemini' in args.extraction_model_name.lower():
                     extraction_model = GeminiInference(args.extraction_model_name, args.api_key, args.requests_per_minute, args.max_tokens)
                 else:
                     extraction_model = APIInference(args.extraction_model_name, args.api_key, args.requests_per_minute, args.max_tokens)
