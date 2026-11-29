@@ -1,16 +1,14 @@
-from dataclasses import dataclass
-from tqdm import tqdm
-from openai import AsyncOpenAI
-import anthropic
-from google import genai
 import asyncio
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from typing import List, Optional, Union
+from dataclasses import dataclass
 
+import anthropic
 import vllm
+from google import genai
+from openai import AsyncOpenAI
+from tqdm import tqdm
 
 from utils.api_utils import generate_from_openai_chat_completion
+
 
 @dataclass
 class GPTInference:

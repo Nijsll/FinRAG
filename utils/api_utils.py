@@ -1,11 +1,10 @@
 import asyncio
-from time import sleep
-from aiohttp import ClientSession
-from tqdm.asyncio import tqdm_asyncio
+import random
+
 import aiolimiter
 import openai
 from openai import AsyncOpenAI, OpenAIError
-import random
+from tqdm.asyncio import tqdm_asyncio
 
 
 async def _throttled_openai_chat_completion_acreate(
@@ -29,7 +28,7 @@ async def _throttled_openai_chat_completion_acreate(
                     top_p=top_p,
                     n=n,
                 )
-            except openai.RateLimitError as e:
+            except openai.RateLimitError:
                 print("Rate limit exceeded, retrying...")
                 await asyncio.sleep(random.randint(10, 20))
             except openai.BadRequestError as e:

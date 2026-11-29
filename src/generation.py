@@ -1,10 +1,12 @@
 from dataclasses import dataclass
+
 from tqdm import tqdm
 
-from src.prompts import SeperatedGenerationPromptTemplates
-from src.prompts import IterativeGenerationPromptTemplates
-from utils.message_formatting import format_paragraphs
-from utils.message_formatting import apply_chat_template
+from src.prompts import (
+    IterativeGenerationPromptTemplates,
+    SeperatedGenerationPromptTemplates,
+)
+from utils.message_formatting import apply_chat_template, format_paragraphs
 
 
 @dataclass
@@ -148,7 +150,4 @@ class IterativeGeneration:
 
 
     def is_solved(self, feedback):
-        if 'done' in feedback.lower() and len(feedback.strip().split()) < 10:
-            return True
-        else:
-            return False
+        return 'done' in feedback.lower() and len(feedback.strip().split()) < 10

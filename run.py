@@ -1,12 +1,12 @@
 import argparse
-from tqdm import tqdm
 import json
 import os
+
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 from datasets import load_dataset
 from transformers import AutoTokenizer
 
-from src.generation import SeperatedGeneration, IterativeGeneration
+from src.generation import IterativeGeneration, SeperatedGeneration
 from src.llm_inference import *
 from utils.code_execution import get_code_execution_results
 from utils.experiment_config import (

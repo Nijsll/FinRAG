@@ -1,7 +1,40 @@
 import ast
-import textwrap
-import re
 import json
+import re
+import textwrap
+
+_SAFE_BUILTINS = {"abs": abs, "max": max, "min": min, "round": round, "sum": sum}
+_ALLOWED_AST_NODES = (
+    ast.Module, ast.FunctionDef, ast.arguments, ast.arg, ast.Return, ast.Assign,
+    ast.Expr, ast.Name, ast.Load, ast.Store, ast.Constant, ast.BinOp, ast.UnaryOp,
+    ast.Call, ast.keyword, ast.Tuple, ast.List, ast.Add, ast.Sub, ast.Mult, ast.Div,
+    ast.FloorDiv, ast.Mod, ast.Pow, ast.UAdd, ast.USub,
+)
+
+
+def _validate_generated_code(tree):
+    nodes = list(ast.walk(tree))
+    if len(nodes) > 1000:
+        raise ValueError("Generated code is too large to execute")
+    function_names = {node.name for node in nodes if isinstance(node, ast.FunctionDef)}
+    for node in nodes:
+        if not isinstance(node, _ALLOWED_AST_NODES):
+            raise TypeError(f"Unsupported code construct: {type(node).__name__}")
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            raise ValueError("Names beginning with double underscores are not allowed")
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name):
+                raise TypeError("Only direct function calls are allowed")
+            if node.func.id not in _SAFE_BUILTINS and node.func.id not in function_names:
+                raise ValueError(f"Function is not allowed: {node.func.id}")
+        if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow)
+                and (not isinstance(node.right, ast.Constant)
+                     or not isinstance(node.right.value, (int, float))
+                     or abs(node.right.value) > 100)):
+            raise ValueError("Exponentiation requires a numeric exponent between -100 and 100")
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and abs(node.value) > 1e12:
+            raise ValueError("Numeric constants larger than 1e12 are not allowed")
+
 
 def parse_code_list(list_str: str) -> list:
     list_str = list_str.strip()
@@ -11,10 +44,12 @@ def parse_code_list(list_str: str) -> list:
         code_list = ast.literal_eval(list_str)
         # If ast.literal_eval returns an empty list but the original string isn’t empty,
         # fall back to another method.
+        if not isinstance(code_list, list):
+            raise TypeError("Expected a list of code snippets")
         if not code_list and list_str != "[]":
             raise ValueError("Empty list returned; falling back.")
         return code_list
-    except Exception:
+    except (SyntaxError, TypeError, ValueError):
         # Fallback: Try to use json.loads after replacing single quotes with double quotes.
         try:
             # Replace any single quotes with double quotes, and remove any trailing commas.
@@ -22,7 +57,8 @@ def parse_code_list(list_str: str) -> list:
             code_list = json.loads(fixed)
             if isinstance(code_list, list):
                 return code_list
-        except Exception:
+        except json.JSONDecodeError:
+            # Use the regex fallback for loosely formatted model output.
             pass
         # As a last resort, use a regex to extract strings between quotes.
         pattern = r'"(.*?)"'
@@ -55,30 +91,31 @@ def execute_code_snippet(code_str: str) -> str:
         else:
             code_obj = compile(tree, filename="<string>", mode="exec")
 
-        # Execute the compiled code in an isolated namespace.
-        local_vars = {}
-        exec(code_obj, local_vars)
+        # Restrict generated snippets to basic arithmetic and simple functions.
+        _validate_generated_code(orig_tree)
+        safe_namespace = {"__builtins__": _SAFE_BUILTINS}
+        exec(code_obj, safe_namespace, safe_namespace)  # noqa: S102 - AST validation and restricted builtins above
 
         # If the transformed code captured a result, return it.
-        if '_result' in local_vars:
-            return str(local_vars['_result'])
+        if '_result' in safe_namespace:
+            return str(safe_namespace['_result'])
         else:
             # No trailing expression; so if there are any top-level function definitions,
             # call them (each with no arguments) and join their results.
             func_names = [node.name for node in orig_tree.body if isinstance(node, ast.FunctionDef)]
             results = []
             for fn in func_names:
-                if fn in local_vars and callable(local_vars[fn]):
+                if fn in safe_namespace and callable(safe_namespace[fn]):
                     try:
-                        res = local_vars[fn]()
+                        res = safe_namespace[fn]()
                         results.append(str(res))
-                    except Exception as e:
+                    except (ArithmeticError, NameError, RecursionError, TypeError, ValueError) as e:
                         results.append(str(e))
             if results:
                 return ", ".join(results)
             else:
                 return ""
-    except Exception as e:
+    except (ArithmeticError, NameError, RecursionError, SyntaxError, TypeError, ValueError) as e:
         return str(e)
 
 def get_code_execution_results(list_of_str: list) -> list:

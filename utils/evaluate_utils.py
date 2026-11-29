@@ -1,17 +1,19 @@
-from tqdm import tqdm
-import json
 import ast
+import json
 import re
 
-from src.prompts import EvaluationPromptTemplates
-from src.prompts import ExtractNumericalValues
-from utils.message_formatting import apply_chat_template
-from utils.code_execution import get_code_execution_results
-from utils.message_formatting import format_paragraphs, format_context
-from rouge_score import rouge_scorer
 from bert_score import score as bert_score_fn
-import re
+from rouge_score import rouge_scorer
+
 from src.llm_inference import *
+from src.prompts import EvaluationPromptTemplates, ExtractNumericalValues
+from utils.code_execution import get_code_execution_results
+from utils.message_formatting import (
+    apply_chat_template,
+    format_context,
+    format_paragraphs,
+)
+
 
 def process_value(x):
     x = x.strip().replace('(', '').replace(')', '').replace('[', '').replace(']', '')
@@ -19,7 +21,7 @@ def process_value(x):
         return float(x.replace('%', '')) / 100
     return float(x)
 
-def compare_with_tolerance(val1, val2, rel_tolerance=1e-2, abs_tolerance=1e-5, scales=[1, 100, 1000, 1000000, 0.01, 0.001, 0.000001]):
+def compare_with_tolerance(val1, val2, rel_tolerance=1e-2, abs_tolerance=1e-5, scales=(1, 100, 1000, 1000000, 0.01, 0.001, 0.000001)):
     for scale in scales:
         scaled_val1 = val1 * scale
         if abs(scaled_val1 - val2) <= max(abs_tolerance, rel_tolerance * max(abs(scaled_val1), abs(val2))):
@@ -147,7 +149,7 @@ def get_attributions_ground_truth(data, ids):
     for item in data:
         attributions = {}
         company = {}
-        for company_name, _ in item['context'].items():
+        for company_name in item['context']:
             company[company_name] = set()
         code_results = []
         professional_knowledge = []
@@ -167,9 +169,8 @@ def get_attributions_ground_truth(data, ids):
                     if x.strip():
                         try:
                             processed_results.append(process_value(x))
-                        except Exception as e:
+                        except (ValueError, AttributeError) as e:
                             print(e)
-                            pass 
                 code_execution_result = processed_results
                 code_results.extend(code_execution_result)
 
@@ -257,7 +258,7 @@ def parse_llm_evaluation_outputs(outputs):
             else:
                 evaluations.append(None)
 
-        except (json.JSONDecodeError, ValueError) as e:
+        except (json.JSONDecodeError, ValueError):
             evaluations.append(None)
 
     return evaluations
@@ -298,7 +299,7 @@ def parse_extraction_outputs(outputs):
             parsed = ast.literal_eval(dict_str)
             attributions.append(parsed['response'])
                 
-        except Exception as e:
+        except (SyntaxError, ValueError, KeyError, TypeError):
             attributions.append(None)
     
     return attributions
@@ -316,28 +317,24 @@ def answer_attribution_extraction(att, gt):
                 if company_name not in company:
                     company[str(company_name)] = set()
                 company[str(company_name)].update(evidence)
-        except Exception as e:
+        except (KeyError, TypeError, AttributeError) as e:
             print(e)
-            pass
         
         try:
             code.append(str(c['code']))
-        except Exception as e:
+        except (KeyError, TypeError, AttributeError) as e:
             print(e)
-            pass
 
         try:
             professional_knowledge.extend(c['professional_knowledge'])
-        except Exception as e: 
+        except (KeyError, TypeError, AttributeError) as e:
             print(e)
-            pass
 
         try:
             answer += f'{cnt}. {c["content"]}\n'
             cnt += 1
-        except Exception as e:
+        except (KeyError, TypeError, AttributeError) as e:
             print(e)
-            pass
     
     company = {k: list(v) for k, v in company.items()}
     code_execution_result = get_code_execution_results([str(code)])
@@ -349,14 +346,13 @@ def answer_attribution_extraction(att, gt):
                     if i.strip():
                         try:
                             processed_results.append(process_value(i))
-                        except Exception as e:
+                        except (ValueError, AttributeError) as e:
                             print(e)
-                            pass
     code_execution_result = processed_results
 
     try:
         professional_knowledge = list(set(professional_knowledge))
-    except Exception as e:
+    except TypeError as e:
         print(e)
         professional_knowledge = []
 
@@ -438,7 +434,7 @@ def evaluate_answers(data, ids, contexts, answers, gts, gt_numerical_values, llm
     rouge_scores = [score['rougeL'].fmeasure for score in rouge_scores]
 
     # Semantic level evaluation
-    P, R, F1 = bert_score_fn(answers, gts, lang="en")
+    _, _, F1 = bert_score_fn(answers, gts, lang="en")
     bert_scores = F1.tolist() 
 
     # LLM-as-a-judge evaluation
@@ -494,14 +490,11 @@ def evaluate_answers(data, ids, contexts, answers, gts, gt_numerical_values, llm
             for local_idx, response in enumerate(numerical_outputs):
                 global_idx = incomplete_indices[local_idx]
 
-                try:
-                    numerical_value_list = re.findall(r"[-+]?\d*\.\d+|\d+", response)
-                    if type(numerical_value_list) == list:
-                        values = [float(x) for x in numerical_value_list]
-                        current_values[global_idx] = values
-                        complete_mask[global_idx] = True
-                except:
-                    pass
+                if not isinstance(response, str):
+                    continue
+                numerical_value_list = re.findall(r"[-+]?\d*\.\d+|\d+", response)
+                current_values[global_idx] = [float(x) for x in numerical_value_list]
+                complete_mask[global_idx] = True
         
         remaining_indices = [i for i in current_indices if not complete_mask[i]]
         for i in remaining_indices:
