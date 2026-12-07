@@ -92,6 +92,65 @@ def _normalized_text(value):
     return re.sub(r"\s+", " ", str(value)).strip().casefold()
 
 
+def _context_numeric_values(text):
+    pattern = r"(?<![\w.])(\((?:\$?\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\)|[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?)"
+    values = []
+    for token in re.findall(pattern, str(text)):
+        parenthesized = token.startswith("(") and token.endswith(")")
+        number = token.strip("() $").replace(",", "").rstrip("%")
+        try:
+            value = float(number)
+            values.append(-abs(value) if parenthesized else value)
+        except ValueError:
+            continue
+    return values
+
+
+def calculate_numerical_reference(numerical_reference):
+    """Calculate an explicitly role-labeled two-input reference, or report why it cannot be done."""
+    if not isinstance(numerical_reference, dict):
+        return {"valid": False, "error": "missing_structured_numerical_reference"}
+    inputs = numerical_reference.get("input_values")
+    if not isinstance(inputs, list) or any(not isinstance(item, dict) for item in inputs):
+        return {"valid": False, "error": "numerical_reference_input_roles_missing"}
+    by_role = {}
+    try:
+        for item in inputs:
+            if any(not str(item.get(field, "")).strip() for field in ("entity", "metric", "unit", "period")):
+                return {"valid": False, "error": "numerical_input_missing_provenance"}
+            role = str(item.get("role", "")).strip()
+            value = float(item["value"])
+            if not role or role in by_role or not math.isfinite(value):
+                return {"valid": False, "error": "invalid_or_duplicate_numerical_input_role"}
+            by_role[role] = value
+    except (KeyError, TypeError, ValueError):
+        return {"valid": False, "error": "invalid_structured_calculation_values"}
+
+    operation = numerical_reference.get("operation")
+    try:
+        if operation in {"difference", "absolute_difference"}:
+            left, right = by_role["left"], by_role["right"]
+            result = left - right if operation == "difference" else abs(left - right)
+            expression = f"{left:g} - {right:g} = {result:g}" if operation == "difference" else f"|{left:g} - {right:g}| = {result:g}"
+        elif operation == "percent_change":
+            baseline, revised = by_role["baseline"], by_role["revised"]
+            if baseline == 0:
+                return {"valid": False, "error": "percent_change_baseline_is_zero"}
+            result = (revised - baseline) / abs(baseline) * 100
+            expression = f"({revised:g} - {baseline:g}) / |{baseline:g}| * 100 = {result:g}%"
+        elif operation == "ratio":
+            numerator, denominator = by_role["numerator"], by_role["denominator"]
+            if denominator == 0:
+                return {"valid": False, "error": "ratio_denominator_is_zero"}
+            result = numerator / denominator
+            expression = f"{numerator:g} / {denominator:g} = {result:g}"
+        else:
+            return {"valid": False, "error": "unsupported_calculation_operation"}
+    except KeyError:
+        return {"valid": False, "error": "required_input_role_missing"}
+    return {"valid": True, "operation": operation, "calculated_value": result, "expression": expression}
+
+
 def validate_edit(record, proposal):
     """Run deterministic checks and return diagnostics; semantics need human review."""
     errors = []
@@ -112,6 +171,9 @@ def validate_edit(record, proposal):
     revised_clauses = proposal.get("revised_clauses")
     revised_numerical_values = proposal.get("revised_numerical_values")
     numerical_reference = proposal.get("numerical_reference")
+    inputs = []
+    missing = []
+    missing_input_details = []
     if not isinstance(numerical_reference, dict):
         errors.append("missing_structured_numerical_reference")
     elif not str(numerical_reference.get("sign_convention", "")).strip():
@@ -130,6 +192,7 @@ def validate_edit(record, proposal):
         errors.append("missing_changed_fact_summary")
     if not str(proposal.get("calculation_notes", "")).strip():
         errors.append("missing_calculation_notes")
+    calculation_diagnostic = calculate_numerical_reference(numerical_reference)
     if numerical_reference is not None:
         if not isinstance(numerical_reference, dict) or not numerical_reference.get("required_final_values"):
             errors.append("invalid_structured_numerical_reference")
@@ -138,33 +201,41 @@ def validate_edit(record, proposal):
             if not isinstance(inputs, list) or not inputs:
                 errors.append("numerical_reference_missing_inputs")
             else:
+                if all(isinstance(item, dict) for item in inputs):
+                    input_values = [item.get("value") for item in inputs]
+                elif all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in inputs):
+                    input_values = inputs
+                    errors.append("numerical_reference_input_roles_missing")
+                else:
+                    input_values = []
+                    errors.append("numerical_reference_missing_inputs")
                 context_text = " ".join(str(p) for ticker, rows in context.items() for i, p in enumerate(rows)
                                          if ticker != company or i != paragraph_index)
                 context_text += " " + edited_paragraph
-                context_numbers = [float(value.replace(",", "").rstrip("%")) for value in
-                                   re.findall(r"(?<!\w)[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?", context_text)]
-                missing = [value for value in inputs if not any(
-                    abs(float(value) - seen) <= max(1e-5, abs(float(value)) * 1e-6)
-                    for seen in context_numbers
-                )]
+                context_numbers = _context_numeric_values(context_text)
+                try:
+                    missing = [value for value in input_values if not any(
+                        abs(float(value) - seen) <= max(1e-5, abs(float(value)) * 1e-6)
+                        for seen in context_numbers
+                    )]
+                except (TypeError, ValueError):
+                    missing = []
+                missing_input_details = [item for item in inputs if isinstance(item, dict)
+                                         and item.get("value") in missing]
                 if missing:
                     errors.append("reported_input_missing_from_source_context")
-            try:
-                values = [float(value) for value in inputs]
-                operation = numerical_reference.get("operation")
-                if operation == "difference" and len(values) >= 2:
-                    calculated = values[0] - values[1]
-                elif operation == "absolute_difference" and len(values) >= 2:
-                    calculated = abs(values[0] - values[1])
-                elif operation == "percent_change" and len(values) >= 2 and values[0] != 0:
-                    calculated = (values[1] - values[0]) / abs(values[0]) * 100
-                else:
-                    calculated = None
+            if not calculation_diagnostic.get("valid"):
+                errors.append(calculation_diagnostic.get("error", "invalid_structured_calculation_values"))
+            else:
                 expected = numerical_reference.get("required_final_values", [])
-                if calculated is None or not any(abs(calculated - float(value)) <= max(1e-5, abs(float(value)) * 0.01) for value in expected):
-                    errors.append("calculation_does_not_match_required_result")
-            except (TypeError, ValueError, ZeroDivisionError):
-                errors.append("invalid_structured_calculation_values")
+                try:
+                    expected = [float(value) for value in expected]
+                    if not expected or any(not math.isfinite(value) for value in expected):
+                        raise ValueError("required results are empty or non-finite")
+                    if not any(abs(calculation_diagnostic["calculated_value"] - value) <= max(1e-5, abs(value) * 0.01) for value in expected):
+                        errors.append("calculation_does_not_match_required_result")
+                except (TypeError, ValueError):
+                    errors.append("invalid_required_final_values")
     if not isinstance(revised_numerical_values, list) or any(
         isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
         for value in (revised_numerical_values if isinstance(revised_numerical_values, list) else [])
@@ -207,10 +278,14 @@ def validate_edit(record, proposal):
         ) if not errors else None,
         "revised_numerical_values": revised_numerical_values if not errors else None,
         "numerical_reference": numerical_reference,
+        "calculation_diagnostic": calculation_diagnostic,
+        "missing_input_values": missing,
+        "missing_inputs": missing_input_details,
     }
 
 
-def build_candidate(record, proposal, validation, dataset_name, split, model_name, evidence_locations, dataset_revision=None):
+def build_candidate(record, proposal, validation, dataset_name, split, model_name, evidence_locations,
+                    dataset_revision=None, generation_attempt=1, retry_feedback=None):
     revision_label = dataset_revision or "default"
     pair_id = f"{dataset_name}@{revision_label}:{split}:{record['id']}"
     source = copy.deepcopy(record)
@@ -228,9 +303,9 @@ def build_candidate(record, proposal, validation, dataset_name, split, model_nam
     }
     edited_context_text = " ".join(str(paragraph) for paragraphs in validation["edited_context"].values() for paragraph in paragraphs)
     numerical_reference = validation.get("numerical_reference") or {}
-    reference_numbers = numerical_reference.get("input_values", [])
-    context_numbers = [float(value.replace(",", "").rstrip("%")) for value in
-                       re.findall(r"(?<!\w)[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?", edited_context_text)]
+    reference_numbers = [item.get("value") for item in numerical_reference.get("input_values", [])
+                         if isinstance(item, dict)]
+    context_numbers = _context_numeric_values(edited_context_text)
     missing_reference_values = [value for value in reference_numbers if not any(
         abs(float(value) - seen) <= max(1e-5, abs(float(value)) * 1e-6)
         for seen in context_numbers
@@ -244,21 +319,46 @@ def build_candidate(record, proposal, validation, dataset_name, split, model_nam
     if re.search(r"\b(strategy|strategies|aggressive|conservative|market perception|expansion|growth perspective)\b",
                  str(validation.get("revised_reference_answer", "")), re.I):
         review_flags.append({"code": "reference_contains_unsupported_interpretation_review"})
-    metric_words = ("revenue", "income", "expense", "depreciation", "interest", "assets", "liabilities", "cash flow")
+    metric_phrases = (
+        "depreciation and amortization", "property and other taxes", "property taxes", "general taxes",
+        "net interest expense", "interest expense", "interest income", "net interest income",
+        "net cash used in investing activities", "net capital expenditures", "capital expenditures",
+        "net cash provided by financing activities", "debt to equity ratio", "common equity ratio",
+        "debt ratio", "revenue", "income", "expense", "interest", "depreciation", "assets", "liabilities",
+    )
+    def metric_normalize(text):
+        return re.sub(r"\b(expenses|ratios|taxes|expenditures|activities)\b",
+                      lambda match: {"expenses": "expense", "ratios": "ratio", "taxes": "tax",
+                                     "expenditures": "expenditure", "activities": "activity"}[match.group(1)],
+                      str(text).casefold())
+    focus_text = metric_normalize(question + " " + str(proposal.get("changed_fact_summary", "")))
+    focus_metrics = [metric for metric in metric_phrases if metric_normalize(metric) in focus_text]
+    focus_metrics = sorted(set(focus_metrics), key=len, reverse=True)
+    focus_metrics = [metric for metric in focus_metrics if not any(
+        metric != other and metric_normalize(metric) in metric_normalize(other)
+        for other in focus_metrics
+    )]
+    if not focus_metrics:
+        focus_metrics = [metric for metric in metric_phrases[-8:] if metric in focus_text]
     relevant_companies = {proposal["target_company"]}
     relevant_companies.update(item.get("company") for item in evidence_locations if item.get("company"))
+    anchor_locations = {(proposal["target_company"], proposal["target_paragraph_index"])}
+    anchor_locations.update((item.get("company"), item.get("paragraph_index")) for item in evidence_locations)
     for ticker, paragraphs in validation["edited_context"].items():
         if ticker not in relevant_companies:
             continue
         claims = []
         for index, paragraph in enumerate(paragraphs):
             text = str(paragraph).casefold()
-            metrics = [metric for metric in metric_words if metric in text]
+            normalized_paragraph = metric_normalize(text)
+            metrics = [metric for metric in focus_metrics if metric_normalize(metric) in normalized_paragraph]
             numbers = set(re.findall(r"(?<!\w)[+-]?\d+(?:\.\d+)?%?", text))
             periods = set(re.findall(r"\b(?:19|20)\d{2}\b|\b(?:first|second|third|fourth) quarter\b", text))
             for old_index, old_metrics, old_numbers, old_periods in claims:
-                if (set(metrics) & old_metrics and numbers and old_numbers and periods
-                        and periods == old_periods and numbers != old_numbers):
+                is_anchor_comparison = ((ticker, old_index) in anchor_locations
+                                        or (ticker, index) in anchor_locations)
+                if (is_anchor_comparison and set(metrics) & old_metrics and numbers and old_numbers
+                        and periods and periods == old_periods and numbers != old_numbers):
                     review_flags.append({"code": "possible_cross_paragraph_metric_conflict", "company": ticker,
                                          "paragraph_indices": [old_index, index], "metrics": sorted(set(metrics) & old_metrics)})
             claims.append((index, set(metrics), numbers, periods))
@@ -293,6 +393,8 @@ def build_candidate(record, proposal, validation, dataset_name, split, model_nam
             "semantic_review_required": True,
             "review_status": "pending",
             "review_flags": review_flags,
+            "generation_attempt": generation_attempt,
+            "retry_feedback": retry_feedback,
         },
     }
 

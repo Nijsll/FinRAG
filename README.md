@@ -210,9 +210,11 @@ python prepare_counterfactual_dataset.py \
     --seed 0
 ```
 
-The command writes `eligibility.json`, `candidates.jsonl`, `edit_attempts.jsonl`, `generation_errors.jsonl`, `review_queue.csv`, and `preparation_manifest.json` under `outputs/counterfactual/`. The review CSV includes the question, both answers, original and edited paragraph, fact-change summary, and calculation notes. Check that the answer and all dependent numbers follow from the changed paragraph. Set `decision` to `approve` or `reject`; approved rows must also name the reviewer. Then freeze the reviewed pairs:
+The command writes `eligibility.json`, `candidates.jsonl`, `edit_attempts.jsonl`, `generation_errors.jsonl`, `review_queue.csv`, and `preparation_manifest.json` under `outputs/counterfactual/`. A proposal that fails deterministic preflight receives one repair attempt with the failed checks and calculation details. Numeric inputs carry roles (`baseline`/`revised`, `left`/`right`, or `numerator`/`denominator`) so differences, percent changes, and ratios can be checked consistently. Both attempts and their feedback are kept in `edit_attempts.jsonl`.
 
-For reproducibility, pass `--dataset_revision <revision>` to pin a Hugging Face dataset revision. Generation resumes by skipping IDs already present in `candidates.jsonl`; use a new output folder when starting an independent candidate set.
+The review CSV includes the question, both answers, original and edited paragraph, fact-change summary, calculation notes, generation attempt, and retry feedback. Check the answer and dependent calculations. Set `decision` to `approve` or `reject`; approved rows must also name the reviewer. A rejection must include reviewer notes to request one repair attempt. Save the CSV and rerun the same `generate` command with the same output folder and sample selection; a successful repair appears as a fresh, pending review row. A rejected item can receive at most two model proposals total, and repaired proposals still require approval before freezing.
+
+For reproducibility, pass `--dataset_revision <revision>` to pin a Hugging Face dataset revision. Generation resumes by skipping accepted candidates and completed two-attempt failures, while reviewer-rejected candidates with notes remain eligible for their single repair attempt. Use a new output folder when starting an independent candidate set.
 
 ```bash
 python prepare_counterfactual_dataset.py --stage freeze
