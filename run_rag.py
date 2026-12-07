@@ -23,6 +23,7 @@ from utils.rag_pipeline import (
     make_condition_documents,
     pair_directory,
     retrieve,
+    evidence_slot_trace,
 )
 
 
@@ -187,10 +188,11 @@ def run_paired_inference(args, parser, client, pairs):
                         )[0]
                         if args.request_interval_seconds > 0:
                             time.sleep(args.request_interval_seconds)
-                    retrieved = retrieve(
+                    ranked = retrieve(
                         pair["question"], query_embeddings[pair["pair_id"]], documents,
-                        args.top_k, args.lexical_weight
+                        max(args.top_k, 10), args.lexical_weight
                     )
+                    retrieved = ranked[:args.top_k]
                     raw_answer, parsed_answer, parse_error = generate_answer(
                         client, args.generator_model_name, pair["question"], retrieved,
                         args.max_tokens, args.max_retries, args.retry_backoff_seconds,
@@ -207,6 +209,13 @@ def run_paired_inference(args, parser, client, pairs):
                             and item["paragraph_index"] == target_paragraph
                             for item in retrieved
                         )
+                    citation_locations = pair.get("metadata", {}).get("edit_provenance", {}).get("evidence_locations", [])
+                    citation_recall = {}
+                    for cutoff in (1, 3, 5, 10):
+                        if citation_locations:
+                            found = {(item["company"], item["paragraph_index"]) for item in ranked[:cutoff]}
+                            expected = {(item["company"], item["paragraph_index"]) for item in citation_locations}
+                            citation_recall[str(cutoff)] = len(found & expected) / len(expected)
                     record = {
                         "pair_id": pair["pair_id"],
                         "original_id": pair.get("original_id"),
@@ -214,6 +223,16 @@ def run_paired_inference(args, parser, client, pairs):
                         "question": pair["question"],
                         "reference_answer": pair["conditions"][condition].get("reference_answer", ""),
                         "retrieved_passages": retrieved,
+                        "retrieval_diagnostics": {
+                            "configured_top_k": args.top_k,
+                            "citation_recall_at_k": citation_recall,
+                            "evidence_slots_by_k": {
+                                str(cutoff): evidence_slot_trace(
+                                    pair["question"], pair.get("metadata", {}).get("tickers", []), ranked[:cutoff]
+                                ) for cutoff in (1, 3, 5, 10)
+                            },
+                            "ranked_candidate_source_ids": [item["source_id"] for item in ranked[:10]],
+                        },
                         "edited_evidence_retrieved": evidence_retrieved,
                         "edited_evidence_location": {
                             "company": target_company,
@@ -251,7 +270,7 @@ def run_paired_inference(args, parser, client, pairs):
         "request_interval_seconds": args.request_interval_seconds,
         "chunk_size": args.chunk_size,
         "chunk_overlap": args.chunk_overlap,
-        "prompt_version": "evidence-only-json-v1",
+        "prompt_version": "evidence-only-json-diagnostic-v2",
         "seed": args.seed,
         "sample_limit": args.sample_limit,
         "requested_pair_ids": sorted(parse_example_ids(args.example_ids) or []),

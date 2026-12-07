@@ -15,8 +15,16 @@ ANSWER_SCHEMA = {
         "status": {"type": "STRING", "enum": ["answered", "abstained"]},
         "answer": {"type": "STRING"},
         "cited_source_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "abstention_diagnostic": {"type": "OBJECT", "nullable": True, "properties": {
+            "reason_code": {"type": "STRING", "enum": ["missing_required_evidence", "conflicting_evidence", "unsupported_inference", "unclear_question"]},
+            "missing_facts": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+                "entity": {"type": "STRING"}, "metric": {"type": "STRING"},
+                "period": {"type": "STRING"}, "scenario": {"type": "STRING"}},
+                "required": ["entity", "metric", "period", "scenario"]}},
+            "conflicting_source_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "detail": {"type": "STRING"}}, "required": ["reason_code", "missing_facts", "conflicting_source_ids", "detail"]},
     },
-    "required": ["status", "answer", "cited_source_ids"],
+    "required": ["status", "answer", "cited_source_ids", "abstention_diagnostic"],
 }
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
@@ -84,8 +92,18 @@ def make_condition_documents(pair, condition, chunk_size, chunk_overlap):
                     "condition": condition,
                     "pair_id": pair["pair_id"],
                     "text": chunk,
+                    "table_context": _table_context(paragraph),
                 })
     return documents
+
+
+def _table_context(paragraph):
+    """Retain nearby table labels and the source paragraph for table-like text."""
+    lines = [line.strip() for line in str(paragraph).splitlines() if line.strip()]
+    table_lines = [line for line in lines if "|" in line or "\t" in line]
+    if not table_lines:
+        return None
+    return {"title_and_headers": lines[:2], "rows": table_lines, "source_text": str(paragraph)}
 
 
 def embed_text_batch(
@@ -154,11 +172,57 @@ def retrieve(query, query_embedding, documents, top_k, lexical_weight=0.3):
             "chunk_index": document["chunk_index"],
             "condition": document["condition"],
             "text": document["text"],
+            "table_context": document.get("table_context"),
             "dense_score": dense_score,
             "lexical_score": lexical_score,
             "hybrid_score": (1.0 - lexical_weight) * dense_score + lexical_weight * lexical_score,
         })
     return sorted(results, key=lambda result: result["hybrid_score"], reverse=True)[:top_k]
+
+
+def evidence_slot_trace(question, tickers, retrieved_documents):
+    """Expose simple entity/period/metric coverage diagnostics for a retrieval trace."""
+    text = " ".join(item.get("text", "") for item in retrieved_documents).casefold()
+    slots = []
+    for ticker in tickers or []:
+        if str(ticker).casefold() in str(question).casefold():
+            slots.append({"slot": "entity", "value": str(ticker),
+                          "retrieved": any(item.get("company") == ticker for item in retrieved_documents)})
+    periods = re.findall(
+        r"(?:March|June|September|December)\s+\d{1,2},?\s+(?:19|20)\d{2}|"
+        r"\bQ[1-4](?:\s+(?:19|20)\d{2})?\b|\b(?:first|second|third|fourth)\s+quarter\b|\b(?:19|20)\d{2}\b",
+        question, re.I,
+    )
+    for period in periods:
+        quarter = re.fullmatch(r"Q([1-4])(?:\s+((?:19|20)\d{2}))?", period, re.I)
+        if quarter:
+            year = quarter.group(2)
+            month = {"1": "march", "2": "june", "3": "september", "4": "december"}[quarter.group(1)]
+            retrieved = (year is None or year.casefold() in text) and (
+                f"q{quarter.group(1)}" in text or month in text or "three months ended" in text
+            )
+        else:
+            retrieved = period.casefold() in text
+        slots.append({"slot": "period", "value": period,
+                      "retrieved": retrieved})
+    metric_terms = re.findall(
+        r"\b(?:financing cash flows?|cash flows?|cash flow|net capital expenditures?|capital expenditures?|"
+        r"financing activities|intrinsic value|if-converted value|net interest income|interest rate sensitivity|"
+        r"revenue|income|expense|depreciation|interest|growth|margin|debt|assets|earnings)\b",
+        question, re.I,
+    )
+    for metric in dict.fromkeys(term.casefold() for term in metric_terms):
+        metric_tokens = {token[:-1] if token.endswith("s") else token for token in tokenize(metric)}
+        evidence_tokens = {token[:-1] if token.endswith("s") else token for token in tokenize(text)}
+        overlap = len(metric_tokens.intersection(evidence_tokens)) / len(metric_tokens) if metric_tokens else 0
+        domain_alias = metric == "intrinsic value" and "if-converted value" in text
+        slots.append({"slot": "metric", "value": metric,
+                      "retrieved": metric in text or overlap >= 0.66 or domain_alias})
+    scenarios = re.findall(r"\+\s?\d+(?:\.\d+)?\s*(?:basis points|bps)", question, re.I)
+    for scenario in scenarios:
+        slots.append({"slot": "scenario", "value": scenario,
+                      "retrieved": scenario.casefold() in text})
+    return slots
 
 
 def load_index(
@@ -185,13 +249,16 @@ def load_index(
 def build_answer_prompt(question, retrieved_documents):
     evidence = [
         {"source_id": item["source_id"], "company": item["company"],
-         "paragraph_index": item["paragraph_index"], "text": item["text"]}
+         "paragraph_index": item["paragraph_index"], "text": item["text"],
+         "table_context": item.get("table_context")}
         for item in retrieved_documents
     ]
     return (
         "Answer the financial question using only the supplied retrieved evidence. "
         "Do not answer from prior knowledge. If the evidence is insufficient or conflicting, "
-        "set status to abstained and answer to an empty string. Otherwise set status to answered, "
+        "set status to abstained, answer to an empty string, no citations, and provide an abstention_diagnostic. "
+        "Use reason_code missing_required_evidence, conflicting_evidence, unsupported_inference, or unclear_question. "
+        "For answered responses set abstention_diagnostic to null. Otherwise set status to answered, "
         "provide a concise answer, and cite the source_id values that support it. Return JSON only.\n\n"
         f"Question:\n{question}\n\nRetrieved evidence:\n"
         f"{json.dumps(evidence, ensure_ascii=False)}"
@@ -228,6 +295,16 @@ def generate_answer(client, model_name, question, retrieved_documents, max_token
             raise ValueError("Answered response must include answer text and a retrieved citation")
         if parsed["status"] == "abstained" and (parsed["answer"].strip() or parsed["cited_source_ids"]):
             raise ValueError("Abstained response must have an empty answer and no citations")
+        if parsed["status"] == "answered" and parsed.get("abstention_diagnostic") is not None:
+            raise ValueError("Answered response must have a null abstention diagnostic")
+        if parsed["status"] == "abstained":
+            diagnostic = parsed.get("abstention_diagnostic")
+            if not isinstance(diagnostic, dict) or diagnostic.get("reason_code") not in {
+                "missing_required_evidence", "conflicting_evidence", "unsupported_inference", "unclear_question"
+            }:
+                raise ValueError("Abstained response requires a valid diagnostic")
+            if not set(diagnostic.get("conflicting_source_ids", [])).issubset(retrieved_ids):
+                raise ValueError("Diagnostic cited a source that was not retrieved")
         return raw_text, parsed, None
     except (AttributeError, json.JSONDecodeError, TypeError, ValueError) as error:
         return raw_text, None, f"invalid_structured_response:{type(error).__name__}"

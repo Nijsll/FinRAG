@@ -111,6 +111,13 @@ def validate_edit(record, proposal):
     edited_paragraph = str(proposal.get("edited_paragraph_text", "")).strip()
     revised_clauses = proposal.get("revised_clauses")
     revised_numerical_values = proposal.get("revised_numerical_values")
+    numerical_reference = proposal.get("numerical_reference")
+    if not isinstance(numerical_reference, dict):
+        errors.append("missing_structured_numerical_reference")
+    elif not str(numerical_reference.get("sign_convention", "")).strip():
+        errors.append("missing_numerical_sign_convention")
+    elif not numerical_reference.get("units") or not numerical_reference.get("periods"):
+        errors.append("numerical_reference_missing_units_or_periods")
     eligible_locations = _valid_evidence_locations(record)
     if not any(item["company"] == company and item["paragraph_index"] == paragraph_index
                for item in eligible_locations):
@@ -123,6 +130,41 @@ def validate_edit(record, proposal):
         errors.append("missing_changed_fact_summary")
     if not str(proposal.get("calculation_notes", "")).strip():
         errors.append("missing_calculation_notes")
+    if numerical_reference is not None:
+        if not isinstance(numerical_reference, dict) or not numerical_reference.get("required_final_values"):
+            errors.append("invalid_structured_numerical_reference")
+        else:
+            inputs = numerical_reference.get("input_values", [])
+            if not isinstance(inputs, list) or not inputs:
+                errors.append("numerical_reference_missing_inputs")
+            else:
+                context_text = " ".join(str(p) for ticker, rows in context.items() for i, p in enumerate(rows)
+                                         if ticker != company or i != paragraph_index)
+                context_text += " " + edited_paragraph
+                context_numbers = [float(value.replace(",", "").rstrip("%")) for value in
+                                   re.findall(r"(?<!\w)[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?", context_text)]
+                missing = [value for value in inputs if not any(
+                    abs(float(value) - seen) <= max(1e-5, abs(float(value)) * 1e-6)
+                    for seen in context_numbers
+                )]
+                if missing:
+                    errors.append("reported_input_missing_from_source_context")
+            try:
+                values = [float(value) for value in inputs]
+                operation = numerical_reference.get("operation")
+                if operation == "difference" and len(values) >= 2:
+                    calculated = values[0] - values[1]
+                elif operation == "absolute_difference" and len(values) >= 2:
+                    calculated = abs(values[0] - values[1])
+                elif operation == "percent_change" and len(values) >= 2 and values[0] != 0:
+                    calculated = (values[1] - values[0]) / abs(values[0]) * 100
+                else:
+                    calculated = None
+                expected = numerical_reference.get("required_final_values", [])
+                if calculated is None or not any(abs(calculated - float(value)) <= max(1e-5, abs(float(value)) * 0.01) for value in expected):
+                    errors.append("calculation_does_not_match_required_result")
+            except (TypeError, ValueError, ZeroDivisionError):
+                errors.append("invalid_structured_calculation_values")
     if not isinstance(revised_numerical_values, list) or any(
         isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
         for value in (revised_numerical_values if isinstance(revised_numerical_values, list) else [])
@@ -164,6 +206,7 @@ def validate_edit(record, proposal):
             f"{index}. {clause.strip()}" for index, clause in enumerate(revised_clauses, start=1)
         ) if not errors else None,
         "revised_numerical_values": revised_numerical_values if not errors else None,
+        "numerical_reference": numerical_reference,
     }
 
 
@@ -181,7 +224,44 @@ def build_candidate(record, proposal, validation, dataset_name, split, model_nam
         "original_fact_text": proposal["original_fact_text"],
         "changed_fact_summary": proposal["changed_fact_summary"],
         "calculation_notes": proposal["calculation_notes"],
+        "numerical_reference": validation.get("numerical_reference"),
     }
+    edited_context_text = " ".join(str(paragraph) for paragraphs in validation["edited_context"].values() for paragraph in paragraphs)
+    numerical_reference = validation.get("numerical_reference") or {}
+    reference_numbers = numerical_reference.get("input_values", [])
+    context_numbers = [float(value.replace(",", "").rstrip("%")) for value in
+                       re.findall(r"(?<!\w)[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?", edited_context_text)]
+    missing_reference_values = [value for value in reference_numbers if not any(
+        abs(float(value) - seen) <= max(1e-5, abs(float(value)) * 1e-6)
+        for seen in context_numbers
+    )]
+    review_flags = []
+    if missing_reference_values:
+        review_flags.append({"code": "reference_value_not_found_in_context", "values": missing_reference_values})
+    question = str(record.get("question", "")).casefold()
+    if "difference" in question and not any(term in question for term in ("absolute", "signed")):
+        review_flags.append({"code": "difference_sign_ambiguous_in_question"})
+    if re.search(r"\b(strategy|strategies|aggressive|conservative|market perception|expansion|growth perspective)\b",
+                 str(validation.get("revised_reference_answer", "")), re.I):
+        review_flags.append({"code": "reference_contains_unsupported_interpretation_review"})
+    metric_words = ("revenue", "income", "expense", "depreciation", "interest", "assets", "liabilities", "cash flow")
+    relevant_companies = {proposal["target_company"]}
+    relevant_companies.update(item.get("company") for item in evidence_locations if item.get("company"))
+    for ticker, paragraphs in validation["edited_context"].items():
+        if ticker not in relevant_companies:
+            continue
+        claims = []
+        for index, paragraph in enumerate(paragraphs):
+            text = str(paragraph).casefold()
+            metrics = [metric for metric in metric_words if metric in text]
+            numbers = set(re.findall(r"(?<!\w)[+-]?\d+(?:\.\d+)?%?", text))
+            periods = set(re.findall(r"\b(?:19|20)\d{2}\b|\b(?:first|second|third|fourth) quarter\b", text))
+            for old_index, old_metrics, old_numbers, old_periods in claims:
+                if (set(metrics) & old_metrics and numbers and old_numbers and periods
+                        and periods == old_periods and numbers != old_numbers):
+                    review_flags.append({"code": "possible_cross_paragraph_metric_conflict", "company": ticker,
+                                         "paragraph_indices": [old_index, index], "metrics": sorted(set(metrics) & old_metrics)})
+            claims.append((index, set(metrics), numbers, periods))
     return {
         "schema_version": SCHEMA_VERSION,
         "pair_id": pair_id,
@@ -212,6 +292,7 @@ def build_candidate(record, proposal, validation, dataset_name, split, model_nam
             "checks": {"valid": validation["valid"], "errors": validation["errors"]},
             "semantic_review_required": True,
             "review_status": "pending",
+            "review_flags": review_flags,
         },
     }
 
@@ -239,6 +320,7 @@ def make_reviewable_pair(candidate):
                 "original": candidate["original"]["record"].get("numerical_values"),
                 "edited": candidate["edited"]["record"].get("numerical_values"),
             },
+            "numerical_reference": candidate["edited"]["record"].get("counterfactual", {}).get("numerical_reference"),
             "source_clauses": candidate["original"]["record"].get("clauses"),
             "source_record_fields": {
                 key: value for key, value in candidate["original"]["record"].items()

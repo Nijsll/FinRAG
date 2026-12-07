@@ -36,12 +36,20 @@ EDIT_SCHEMA = {
         "changed_fact_summary": {"type": "STRING"},
         "revised_clauses": {"type": "ARRAY", "items": {"type": "STRING"}},
         "revised_numerical_values": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+        "numerical_reference": {"type": "OBJECT", "properties": {
+            "input_values": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+            "required_final_values": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+            "units": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "periods": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "sign_convention": {"type": "STRING"},
+            "operation": {"type": "STRING", "enum": ["difference", "absolute_difference", "percent_change"]}},
+            "required": ["input_values", "required_final_values", "units", "periods", "sign_convention", "operation"]},
         "calculation_notes": {"type": "STRING"},
     },
     "required": [
         "target_company", "target_paragraph_index", "original_fact_text",
         "edited_paragraph_text", "changed_fact_summary", "revised_clauses",
-        "revised_numerical_values", "calculation_notes",
+        "revised_numerical_values", "calculation_notes", "numerical_reference",
     ],
 }
 
@@ -127,7 +135,7 @@ def write_review_queue(path, candidates):
         "pair_id", "decision", "reviewer", "notes", "question", "original_answer",
         "revised_answer", "target_company", "target_paragraph_index", "original_paragraph",
         "edited_paragraph", "changed_fact_summary", "calculation_notes", "evidence_locations",
-        "original_numerical_values", "revised_numerical_values",
+        "original_numerical_values", "revised_numerical_values", "numerical_reference", "conflict_disposition",
     ]
     existing_rows = {}
     if path.exists():
@@ -163,6 +171,7 @@ def write_review_queue(path, candidates):
                 "revised_numerical_values": json.dumps(
                     candidate["edited"]["record"].get("numerical_values"), ensure_ascii=False
                 ),
+                "numerical_reference": json.dumps(edit.get("numerical_reference"), ensure_ascii=False),
             })
             row.setdefault("decision", "")
             row.setdefault("reviewer", "")
@@ -265,6 +274,7 @@ def read_reviews(path):
                 "decision": decision,
                 "reviewer": (row.get("reviewer") or "").strip(),
                 "notes": (row.get("notes") or "").strip(),
+                "conflict_disposition": (row.get("conflict_disposition") or "").strip().lower(),
             }
     return reviews
 
@@ -287,7 +297,10 @@ def run_freeze(args, parser):
         review = reviews.get(pair_id, {"decision": "", "reviewer": "", "notes": ""})
         if not candidate.get("validation", {}).get("automated_checks_passed"):
             review_log.append({"pair_id": pair_id, **review, "status": "failed_automated_checks"})
-        elif review["decision"] == "approve" and review["reviewer"]:
+        elif review["decision"] == "approve" and review["reviewer"] and (
+            not candidate.get("validation", {}).get("review_flags")
+            or review.get("conflict_disposition") in {"resolved", "related_metric"}
+        ):
             approved.append(make_reviewable_pair(candidate))
             review_log.append({"pair_id": pair_id, **review, "status": "approved"})
         elif review["decision"] == "reject":
@@ -295,7 +308,9 @@ def run_freeze(args, parser):
             review_log.append({"pair_id": pair_id, **review, "status": "rejected"})
         else:
             unreviewed_ids.append(pair_id)
-            review_log.append({"pair_id": pair_id, **review, "status": "unreviewed_or_missing_reviewer"})
+            status = "conflict_disposition_required" if candidate.get("validation", {}).get("review_flags") and review["decision"] == "approve" else "unreviewed_or_missing_reviewer"
+            review_log.append({"pair_id": pair_id, **review, "status": status,
+                               "review_flags": candidate.get("validation", {}).get("review_flags", [])})
 
     output_dir = Path(args.output_path)
     output_dir.mkdir(parents=True, exist_ok=True)

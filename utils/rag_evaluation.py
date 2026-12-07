@@ -218,27 +218,27 @@ def evaluate_pair(client, model_name, pair, traces, max_tokens, max_retries, ret
     if original_abstained:
         judged["original_answer_matches_original_reference"] = False
     values = pair.get("metadata", {}).get("numerical_values", {})
+    numerical_reference = pair.get("metadata", {}).get("numerical_reference") or {}
+    original_expected = values.get("original") if isinstance(values, dict) else None
+    edited_expected = numerical_reference.get("required_final_values") or (
+        values.get("edited") if isinstance(values, dict) else None
+    )
     original_numeric_match = numerical_values_match(
-        original_answer, values.get("original") if isinstance(values, dict) else None
+        original_answer, original_expected
     )
     edited_original_numeric_match = numerical_values_match(
-        edited_answer, values.get("original") if isinstance(values, dict) else None
+        edited_answer, original_expected
     )
     edited_numeric_match = numerical_values_match(
-        edited_answer, values.get("edited") if isinstance(values, dict) else None
+        edited_answer, edited_expected
     )
-    numeric_overrides = []
+    numeric_disagreements = []
     if original_numeric_match is False and judged["original_answer_matches_original_reference"]:
-        judged["original_answer_matches_original_reference"] = False
-        numeric_overrides.append("original answer failed the deterministic numerical reference check")
+        numeric_disagreements.append("original_semantic_match_numeric_mismatch")
     if edited_numeric_match is False and judged["edited_answer_matches_revised_reference"]:
-        judged["edited_answer_matches_revised_reference"] = False
-        numeric_overrides.append("edited answer failed the deterministic revised numerical reference check")
+        numeric_disagreements.append("edited_semantic_match_numeric_mismatch")
     if edited_original_numeric_match is False and judged["edited_answer_matches_original_reference"]:
-        judged["edited_answer_matches_original_reference"] = False
-        numeric_overrides.append("edited answer failed the deterministic original numerical reference check")
-    if numeric_overrides:
-        judged["rationale"] += " Numerical check: " + "; ".join(numeric_overrides) + "."
+        numeric_disagreements.append("edited_original_semantic_match_numeric_mismatch")
     edited_evidence_retrieved = edited_trace.get("edited_evidence_retrieved")
     return {
         "pair_id": pair_id,
@@ -254,6 +254,10 @@ def evaluate_pair(client, model_name, pair, traces, max_tokens, max_retries, ret
         "original_numerical_values_match": original_numeric_match,
         "edited_numerical_values_match_original": edited_original_numeric_match,
         "edited_numerical_values_match": edited_numeric_match,
+        "required_final_values": edited_expected,
+        "input_values": numerical_reference.get("input_values"),
+        "semantic_numeric_disagreements": numeric_disagreements,
+        "abstention_diagnostic": (edited_trace.get("answer") or {}).get("abstention_diagnostic"),
         "edited_evidence_retrieved": edited_evidence_retrieved,
         "edited_evidence_location": edited_trace.get("edited_evidence_location"),
         "rationale": judged["rationale"],
