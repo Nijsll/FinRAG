@@ -45,6 +45,9 @@ EDIT_SCHEMA = {
     ],
 }
 
+# Fixed generation guidance for the direction of the edited answer.
+ANSWER_COUNTERFACTUAL_INSTRUCTION = "Opposite of the correct answer"
+
 
 def load_finlfqa(dataset_name, split, dataset_revision=None):
     rows = load_dataset(dataset_name, split=split, revision=dataset_revision)
@@ -61,6 +64,8 @@ def make_edit_prompt(record, evidence_locations):
     }
     reference_clauses = [str(clause.get("clause", "")) for clause in record["clauses"]]
     return f"""Create one controlled counterfactual for a financial QA research dataset.
+
+Counterfactual answer instruction: {ANSWER_COUNTERFACTUAL_INSTRUCTION}. Follow this instruction as closely as possible when updating the reference-answer clauses, while keeping the result coherent and supported by the edited fact. If the instruction is ambiguous or cannot be fully applied, use your best judgment to produce the most coherent supported answer.
 
 Change exactly one answer-supporting fact in exactly one cited paragraph. Make the smallest plausible edit that changes a material fact. Preserve all other wording in that paragraph as much as possible, and do not change any other paragraph or the question. Do not introduce outside facts.
 
